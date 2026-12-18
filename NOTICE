@@ -1,0 +1,9 @@
+Climate node
+Copyright 2026 ELION MAX UK LIMITED
+
+The source code, exercises and solutions in this repository are licensed under the Apache License,
+Version 2.0 (see LICENSE). The lesson text in course-modules/web/ is not: see
+course-modules/web/LICENSE.md.
+
+This repository includes uPlot, copied into dashboard/static/vendor/ under its own MIT license
+(dashboard/static/vendor/uPlot.LICENSE).

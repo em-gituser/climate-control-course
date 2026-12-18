@@ -1,0 +1,209 @@
+diff --git a/lib/climate/include/climate/controller.hpp b/lib/climate/include/climate/controller.hpp
+index 099a5fb..daedd72 100644
+--- a/lib/climate/include/climate/controller.hpp
++++ b/lib/climate/include/climate/controller.hpp
+@@ -11,10 +11,10 @@
+ namespace climate {
+ 
+ struct ControllerConfig {
+-    int temp_setpoint_mc = 24'000;
++    Temperature temp_setpoint = Temperature::from_millicelsius(24'000);
+     int co2_limit_ppm = 3'000;
+     int nh3_limit_ppb = 20'000;
+-    int rh_limit_permille = 700;
++    Humidity rh_limit = Humidity::from_permille(700);
+     Permille min_fan{150};    // ventilation floor, never lower in normal running
+     Permille safe_fan{300};   // used when there is no trustworthy reading
+     Permille max_step{50};    // largest actuator move per control step
+@@ -47,7 +47,8 @@ public:
+ 
+ private:
+     [[nodiscard]] Commands demand(const SensorReadings& r) const {
+-        const int error_mc = r.temp_mc - config_.temp_setpoint_mc;  // positive when too warm
++        // positive when too warm
++        const int error_mc = (r.temperature - config_.temp_setpoint).millicelsius();
+ 
+         // 250 permille of heat for each degree below the setpoint
+         const Permille heater{-error_mc / 4};
+@@ -56,12 +57,12 @@ private:
+         const int for_heat = (error_mc - 1'000) / 5;
+         const int for_co2 = r.co2_ppm - config_.co2_limit_ppm;
+         const int for_nh3 = (r.nh3_ppb - config_.nh3_limit_ppb) / 20;
+-        const int for_rh = (r.rh_permille - config_.rh_limit_permille) * 2;
++        const int for_rh = (r.humidity.permille() - config_.rh_limit.permille()) * 2;
+         const int extra = std::max({0, for_heat, for_co2, for_nh3, for_rh});
+         const Permille fan{config_.min_fan.value() + extra};
+ 
+         // Cooling pads only when well above the setpoint and the air is not already humid
+-        const bool humid = r.rh_permille > 800;
++        const bool humid = r.humidity > Humidity::from_permille(800);
+         const Permille cooling{humid ? 0 : (error_mc - 4'000) / 4};
+ 
+         return {heater, fan, cooling};
+diff --git a/lib/climate/include/climate/link.hpp b/lib/climate/include/climate/link.hpp
+index c95c17c..1b23514 100644
+--- a/lib/climate/include/climate/link.hpp
++++ b/lib/climate/include/climate/link.hpp
+@@ -46,7 +46,10 @@ inline std::optional<SensorFrame> parse_sensor_line(std::string_view line) {
+     if (at != end || field[0] < 0) {
+         return std::nullopt;
+     }
+-    return SensorFrame{static_cast<unsigned>(field[0]), {field[1], field[2], field[3], field[4]}};
++    // The only place where bare numbers from the wire become quantities
++    return SensorFrame{static_cast<unsigned>(field[0]),
++                       {Temperature::from_millicelsius(field[1]), Humidity::from_permille(field[2]),
++                        field[3], field[4]}};
+ }
+ 
+ }  // namespace climate
+diff --git a/lib/climate/include/climate/types.hpp b/lib/climate/include/climate/types.hpp
+index 51c61d0..b5ede2d 100644
+--- a/lib/climate/include/climate/types.hpp
++++ b/lib/climate/include/climate/types.hpp
+@@ -4,6 +4,8 @@
+ #include <algorithm>
+ #include <compare>
+ 
++#include "climate/units.hpp"
++
+ namespace climate {
+ 
+ // Actuator command in thousandths of full scale, always within 0..1000.
+@@ -18,8 +20,8 @@ private:
+ };
+ 
+ struct SensorReadings {
+-    int temp_mc;      // air temperature, thousandths of a degree C
+-    int rh_permille;  // relative humidity
++    Temperature temperature;  // air temperature
++    Humidity humidity;        // relative humidity
+     int co2_ppm;
+     int nh3_ppb;
+ };
+diff --git a/lib/climate/include/climate/units.hpp b/lib/climate/include/climate/units.hpp
+new file mode 100644
+index 0000000..0d2b761
+--- /dev/null
++++ b/lib/climate/include/climate/units.hpp
+@@ -0,0 +1,51 @@
++// Physical quantities as types of their own, so that the compiler catches a mix-up.
++#pragma once
++
++#include <compare>
++
++namespace climate {
++
++// A difference between two temperatures, in thousandths of a degree C.
++class TemperatureDelta {
++public:
++    constexpr explicit TemperatureDelta(int millicelsius) : mc_{millicelsius} {}
++    [[nodiscard]] constexpr int millicelsius() const { return mc_; }
++    constexpr auto operator<=>(const TemperatureDelta&) const = default;
++
++private:
++    int mc_;
++};
++
++// A point on the temperature scale. Two points can be compared and subtracted, but not added.
++class Temperature {
++public:
++    [[nodiscard]] static constexpr Temperature from_millicelsius(int mc) { return Temperature{mc}; }
++    [[nodiscard]] constexpr int millicelsius() const { return mc_; }
++    constexpr auto operator<=>(const Temperature&) const = default;
++
++    friend constexpr TemperatureDelta operator-(Temperature a, Temperature b) {
++        return TemperatureDelta{a.mc_ - b.mc_};
++    }
++
++private:
++    constexpr explicit Temperature(int mc) : mc_{mc} {}
++    int mc_;
++};
++
++// Relative humidity in thousandths. Not clamped: an impossible reading must stay visible.
++class Humidity {
++public:
++    [[nodiscard]] static constexpr Humidity from_permille(int permille) {
++        return Humidity{permille};
++    }
++    [[nodiscard]] constexpr int permille() const { return permille_; }
++    constexpr auto operator<=>(const Humidity&) const = default;
++
++private:
++    constexpr explicit Humidity(int permille) : permille_{permille} {}
++    int permille_;
++};
++
++static_assert(sizeof(Temperature) == sizeof(int) && sizeof(Humidity) == sizeof(int));
++
++}  // namespace climate
+diff --git a/tests/unit/test_controller.cpp b/tests/unit/test_controller.cpp
+index b43668a..ac74795 100644
+--- a/tests/unit/test_controller.cpp
++++ b/tests/unit/test_controller.cpp
+@@ -6,11 +6,17 @@
+ 
+ using climate::Commands;
+ using climate::Controller;
++using climate::Humidity;
+ using climate::SensorReadings;
++using climate::Temperature;
+ 
+ namespace {
+ 
+-constexpr SensorReadings kComfortable{24'000, 550, 2000, 10'000};
++// Comfortable unless a test says otherwise
++constexpr SensorReadings reading(int temp_mc = 24'000, int co2_ppm = 2000, int nh3_ppb = 10'000) {
++    return {Temperature::from_millicelsius(temp_mc), Humidity::from_permille(550), co2_ppm,
++            nh3_ppb};
++}
+ 
+ Commands settle(Controller& controller, const SensorReadings& readings) {
+     Commands out;
+@@ -30,7 +36,7 @@ TEST(Controller, StartsSafeAndRampsToTheSafeFanSpeed) {
+ 
+ TEST(Controller, KeepsTheVentilationFloorWhenAllIsWell) {
+     Controller controller;
+-    const Commands out = settle(controller, kComfortable);
++    const Commands out = settle(controller, reading());
+     EXPECT_FALSE(controller.safe());
+     EXPECT_EQ(out.heater.value(), 0);
+     EXPECT_EQ(out.fan.value(), 150);
+@@ -39,18 +45,18 @@ TEST(Controller, KeepsTheVentilationFloorWhenAllIsWell) {
+ 
+ TEST(Controller, HeatsInProportionWhenCold) {
+     Controller controller;
+-    EXPECT_EQ(settle(controller, {22'000, 550, 2000, 10'000}).heater.value(), 500);
++    EXPECT_EQ(settle(controller, reading(22'000)).heater.value(), 500);
+ }
+ 
+ TEST(Controller, VentilatesWhenAGasLimitIsExceeded) {
+     Controller controller;
+-    EXPECT_EQ(settle(controller, {24'000, 550, 3200, 10'000}).fan.value(), 350);
+-    EXPECT_EQ(settle(controller, {24'000, 550, 2000, 26'000}).fan.value(), 450);
++    EXPECT_EQ(settle(controller, reading(24'000, 3200)).fan.value(), 350);
++    EXPECT_EQ(settle(controller, reading(24'000, 2000, 26'000)).fan.value(), 450);
+ }
+ 
+ TEST(Controller, HoldsThroughAShortGapThenGoesSafe) {
+     Controller controller;
+-    settle(controller, {22'000, 550, 2000, 10'000});
++    settle(controller, reading(22'000));
+     controller.update(std::nullopt);
+     controller.update(std::nullopt);
+     EXPECT_FALSE(controller.safe());
+diff --git a/tests/unit/test_link.cpp b/tests/unit/test_link.cpp
+index 985e92a..a5e6476 100644
+--- a/tests/unit/test_link.cpp
++++ b/tests/unit/test_link.cpp
+@@ -8,8 +8,8 @@ TEST(Link, ParsesASensorFrame) {
+     const auto frame = parse_sensor_line("$S,7,-1500,612,2400,18250");
+     ASSERT_TRUE(frame.has_value());
+     EXPECT_EQ(frame->step, 7U);
+-    EXPECT_EQ(frame->readings.temp_mc, -1500);
+-    EXPECT_EQ(frame->readings.rh_permille, 612);
++    EXPECT_EQ(frame->readings.temperature.millicelsius(), -1500);
++    EXPECT_EQ(frame->readings.humidity.permille(), 612);
+     EXPECT_EQ(frame->readings.co2_ppm, 2400);
+     EXPECT_EQ(frame->readings.nh3_ppb, 18250);
+ }

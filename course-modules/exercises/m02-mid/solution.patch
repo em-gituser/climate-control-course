@@ -1,0 +1,60 @@
+diff --git a/app/src/main.cpp b/app/src/main.cpp
+index 728b595..704c64e 100644
+--- a/app/src/main.cpp
++++ b/app/src/main.cpp
+@@ -1,4 +1,5 @@
+ // Climate control node: once a second, read the sensors, run the controller and send the commands.
++// Status reports are written by a separate, lower priority thread, so they can never delay control.
+ #include <zephyr/device.h>
+ #include <zephyr/drivers/uart.h>
+ #include <zephyr/kernel.h>
+@@ -7,6 +8,7 @@
+ #include <array>
+ #include <cstddef>
+ #include <optional>
++#include <type_traits>
+ 
+ #include "climate/controller.hpp"
+ #include "climate/link.hpp"
+@@ -24,6 +26,26 @@ const device* const plant_uart = DEVICE_DT_GET(DT_ALIAS(plant_link));
+ K_TIMER_DEFINE(control_tick, nullptr, nullptr);
+ K_MSGQ_DEFINE(received_lines, sizeof(Line), 4, 1);
+ 
++// A queue copies its messages byte by byte
++static_assert(std::is_trivially_copyable_v<report::Report>);
++K_MSGQ_DEFINE(reports, sizeof(report::Report), 2, alignof(report::Report));
++
++constexpr int kReporterStack = 1024;
++constexpr int kReporterPriority = 7;  // a larger number than main's 0, so a lower priority
++
++// Sleeps until there is a report to write. It owns its copy, so control can carry on meanwhile.
++void report_thread(void*, void*, void*) {
++    report::Report next{0, {}, {}, false};
++    for (;;) {
++        if (k_msgq_get(&reports, &next, K_FOREVER) == 0) {
++            report::write(next);
++        }
++    }
++}
++
++K_THREAD_DEFINE(reporter, kReporterStack, report_thread, nullptr, nullptr, nullptr,
++                kReporterPriority, 0, 0);
++
+ // Collects bytes into lines. A line that is too long is dropped whole.
+ void on_plant_byte(const device* uart, void*) {
+     static Line line{};
+@@ -101,8 +123,12 @@ int main() {
+                controller.safe() ? "safe" : "auto", commands.heater.value(), commands.fan.value(),
+                commands.cooling.value());
+         if (step % kReportEvery == 0) {
+-            report::write(
+-                {step, readings.value_or(climate::SensorReadings{}), commands, controller.safe()});
++            const report::Report next{step, readings.value_or(climate::SensorReadings{}), commands,
++                                      controller.safe()};
++            // Never wait here. If the reporter is behind, losing a report is the lesser evil.
++            if (k_msgq_put(&reports, &next, K_NO_WAIT) != 0) {
++                printk("climate-node: report dropped step=%u\n", step);
++            }
+         }
+         send_commands(step, commands, controller.safe());
+     }

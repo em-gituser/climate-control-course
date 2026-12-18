@@ -1,0 +1,105 @@
+diff --git a/app/src/main.cpp b/app/src/main.cpp
+index e109b0a..74faf48 100644
+--- a/app/src/main.cpp
++++ b/app/src/main.cpp
+@@ -99,9 +99,9 @@ int main() {
+         const auto readings = fresh_reading(step - 1);
+         const climate::Commands commands = controller.update(readings);
+ 
+-        k_sem_take(&shared::lock, K_FOREVER);
++        k_mutex_lock(&shared::lock, K_FOREVER);
+         shared::records.add({step, readings.value_or(climate::SensorReadings{}), commands});
+-        k_sem_give(&shared::lock);
++        k_mutex_unlock(&shared::lock);
+ 
+         // Log first: the simulator pauses as soon as the command line is complete
+         printk("climate-node: step=%u mode=%s heat=%d fan=%d cool=%d\n", step,
+diff --git a/app/src/recorder.cpp b/app/src/recorder.cpp
+index 9658178..1c8dd58 100644
+--- a/app/src/recorder.cpp
++++ b/app/src/recorder.cpp
+@@ -7,7 +7,7 @@
+ namespace shared {
+ 
+ history::History records;
+-K_SEM_DEFINE(lock, 1, 1);
++K_MUTEX_DEFINE(lock);
+ 
+ }  // namespace shared
+ 
+@@ -22,11 +22,11 @@ void run(void*, void*, void*) {
+     k_timer_start(&recorder_tick, K_MSEC(990), K_MSEC(1000));
+     for (;;) {
+         k_timer_status_sync(&recorder_tick);
+-        // Nobody else may touch the records while they are being written out
+-        k_sem_take(&shared::lock, K_FOREVER);
++        // Hold the lock only to copy. The slow write works on our own copy, with the lock free.
++        k_mutex_lock(&shared::lock, K_FOREVER);
+         const std::size_t count = shared::records.take_all(batch);
++        k_mutex_unlock(&shared::lock);
+         history::store(batch, count);
+-        k_sem_give(&shared::lock);
+     }
+ }
+ 
+diff --git a/app/src/shared.hpp b/app/src/shared.hpp
+index 4c4f2b3..809753e 100644
+--- a/app/src/shared.hpp
++++ b/app/src/shared.hpp
+@@ -8,6 +8,8 @@
+ namespace shared {
+ 
+ extern history::History records;
+-extern struct k_sem lock;  // one thread at a time may touch records
++// One thread at a time may touch records. A mutex has an owner, so the kernel can lend the owner
++// the priority of whoever is waiting. A semaphore has no owner and cannot.
++extern struct k_mutex lock;
+ 
+ }  // namespace shared
+diff --git a/lib/climate/include/climate/rta.hpp b/lib/climate/include/climate/rta.hpp
+new file mode 100644
+index 0000000..aaf44ea
+--- /dev/null
++++ b/lib/climate/include/climate/rta.hpp
+@@ -0,0 +1,41 @@
++// Response-time analysis for fixed priority, preemptive scheduling.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <span>
++
++namespace climate {
++
++struct TaskTiming {
++    std::uint32_t cost_us;      // worst-case CPU time of one activation
++    std::uint32_t period_us;    // time between two activations, which is also its deadline
++    std::uint32_t blocking_us;  // longest time a lower priority task can hold it up
++};
++
++// The longest time from the release of tasks[index] to its completion, or nothing when it can
++// miss its deadline. Tasks are ordered from the highest priority to the lowest.
++constexpr std::optional<std::uint32_t> response_time(std::span<const TaskTiming> tasks,
++                                                     std::size_t index) {
++    const TaskTiming& task = tasks[index];
++    const std::uint64_t own = std::uint64_t{task.cost_us} + task.blocking_us;
++
++    // Start with the task alone, then add what more urgent tasks take in that time, and repeat
++    // until the answer stops growing
++    std::uint64_t response = own;
++    while (response <= task.period_us) {
++        std::uint64_t next = own;
++        for (const TaskTiming& urgent : tasks.first(index)) {
++            const std::uint64_t releases = (response + urgent.period_us - 1) / urgent.period_us;
++            next += releases * urgent.cost_us;
++        }
++        if (next == response) {
++            return static_cast<std::uint32_t>(response);
++        }
++        response = next;
++    }
++    return std::nullopt;
++}
++
++}  // namespace climate

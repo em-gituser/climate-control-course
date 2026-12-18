@@ -1,0 +1,126 @@
+diff --git a/app/CMakeLists.txt b/app/CMakeLists.txt
+index 3bac55a..0f066a8 100644
+--- a/app/CMakeLists.txt
++++ b/app/CMakeLists.txt
+@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20.0)
+ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+ project(climate_node LANGUAGES C CXX)
+ 
+-target_sources(app PRIVATE src/main.cpp)
++target_sources(app PRIVATE src/main.cpp src/sensor.c)
+ target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lib/climate/include)
+ # Zephyr's static initialiser macros omit fields, which C++ -Wextra reports
+ target_compile_options(app PRIVATE -Wall -Wextra -Werror -Wno-missing-field-initializers)
+diff --git a/app/src/main.cpp b/app/src/main.cpp
+index 7b2ef41..07c5ae5 100644
+--- a/app/src/main.cpp
++++ b/app/src/main.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "climate/controller.hpp"
+ #include "climate/link.hpp"
++#include "sensor.h"
+ 
+ namespace {
+ 
+@@ -66,6 +67,16 @@ std::optional<climate::SensorReadings> fresh_reading(unsigned previous_step) {
+     return readings;
+ }
+ 
++// Range checks and smooths the readings before the controller sees them
++climate::SensorReadings condition(const climate::SensorReadings& raw) {
++    sensor_put(SENSOR_TEMP, raw.temp_mc);
++    sensor_put(SENSOR_RH, raw.rh_permille);
++    sensor_put(SENSOR_CO2, raw.co2_ppm);
++    sensor_put(SENSOR_NH3, raw.nh3_ppb);
++    return {sensor_get(SENSOR_TEMP), sensor_get(SENSOR_RH), sensor_get(SENSOR_CO2),
++            sensor_get(SENSOR_NH3)};
++}
++
+ void send_commands(unsigned step, const climate::Commands& c, bool safe) {
+     Line line{};
+     snprintk(line.data(), line.size(), "$A,%u,%d,%d,%d,%d\n", step, c.heater.value(), c.fan.value(),
+@@ -91,7 +102,10 @@ int main() {
+ 
+     for (unsigned step = 1;; ++step) {
+         k_timer_status_sync(&control_tick);
+-        const auto readings = fresh_reading(step - 1);
++        auto readings = fresh_reading(step - 1);
++        if (readings) {
++            readings = condition(*readings);
++        }
+         const climate::Commands commands = controller.update(readings);
+ 
+         // Log first: the simulator pauses as soon as the command line is complete
+diff --git a/app/src/sensor.c b/app/src/sensor.c
+new file mode 100644
+index 0000000..bbc89e6
+--- /dev/null
++++ b/app/src/sensor.c
+@@ -0,0 +1,33 @@
++#include "sensor.h"
++
++static const int limits[SENSOR_COUNT][2] = {
++    {-40000, 80000}, /* temperature, thousandths of a degree C */
++    {0, 1000},       /* relative humidity, per mille */
++    {0, 10000},      /* CO2, ppm */
++    {0, 100000},     /* NH3, ppb */
++};
++
++static int window[SENSOR_COUNT][SENSOR_WINDOW];
++static int next[SENSOR_COUNT];
++
++int sensor_put(int id, int value)
++{
++    if (value < limits[id][0] || value > limits[id][1]) {
++        return -1;
++    }
++    window[id][next[id]] = value;
++    next[id]++;
++    if (next[id] > SENSOR_WINDOW) {
++        next[id] = 0;
++    }
++    return 0;
++}
++
++int sensor_get(int id)
++{
++    int sum = 0;
++    for (int i = 0; i < SENSOR_WINDOW; i++) {
++        sum += window[id][i];
++    }
++    return sum / SENSOR_WINDOW;
++}
+diff --git a/app/src/sensor.h b/app/src/sensor.h
+new file mode 100644
+index 0000000..40b4456
+--- /dev/null
++++ b/app/src/sensor.h
+@@ -0,0 +1,27 @@
++/* Sensor conditioning: range check and moving average. Inherited from an earlier controller. */
++#ifndef SENSOR_H
++#define SENSOR_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define SENSOR_TEMP 0
++#define SENSOR_RH 1
++#define SENSOR_CO2 2
++#define SENSOR_NH3 3
++#define SENSOR_COUNT 4
++
++#define SENSOR_WINDOW 4
++
++/* Take one raw value. Returns 0 when it was taken and -1 when it was out of range. */
++int sensor_put(int id, int value);
++
++/* The average of the last SENSOR_WINDOW values taken. */
++int sensor_get(int id);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif

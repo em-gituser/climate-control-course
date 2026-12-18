@@ -1,0 +1,23 @@
+build/
+build-unit/
+build-robot/
+
+
+.env
+.env.*
+
+
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+
+.vite
+build-plant/
+build-sim/
+__pycache__/
+build-bench/

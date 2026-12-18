@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Poultry house dashboard</title>
+  <link rel="stylesheet" href="vendor/uPlot.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Poultry house</h1>
+      <p>Simulated: STM32F407 firmware in Renode with a teaching model of the house</p>
+    </div>
+    <div class="controls">
+      <button id="pause" type="button">Pause</button>
+      <label>Speed
+        <select id="speed">
+          <option value="1">1×</option>
+          <option value="10">10×</option>
+          <option value="60" selected>60×</option>
+          <option value="0">Max</option>
+        </select>
+      </label>
+      <button id="restart" type="button">Restart</button>
+      <a id="save" href="run.csv" download="run.csv">Save run</a>
+      <label class="file">Open recording <input id="open" type="file" accept=".csv"></label>
+      <button id="live" type="button" hidden>Back to live</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="status" aria-live="polite">
+      <div><span>Simulation</span><strong id="state">Connecting</strong></div>
+      <div><span>Simulated time</span><strong id="clock">0:00</strong></div>
+      <div><span>Controller mode</span><strong id="mode">-</strong></div>
+      <div><span>Controller</span><strong>Proportional</strong></div>
+    </section>
+    <p id="message" role="alert" hidden></p>
+
+    <h2>Measurements</h2>
+    <section id="measurements" class="cards four"></section>
+
+    <h2>Actuators</h2>
+    <section id="actuators" class="cards three"></section>
+
+    <h2>Measurements over time</h2>
+    <section id="measurement-charts" class="charts two"></section>
+
+    <h2>Actuator outputs over time</h2>
+    <section id="actuator-charts" class="charts three"></section>
+
+    <details>
+      <summary>Table view (one row per simulated minute)</summary>
+      <div class="scroll"><table id="table"></table></div>
+    </details>
+  </main>
+
+  <script src="vendor/uPlot.iife.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

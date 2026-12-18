@@ -1,0 +1,6 @@
+// The stock Discovery board clocks SysTick at 72 MHz. Zephyr runs this board at
+// 168 MHz, so without this override simulated time is 2.33 times slow.
+using "platforms/boards/stm32f4_discovery.repl"
+
+nvic:
+    systickFrequency: 168000000

@@ -1,0 +1,381 @@
+diff --git a/app/CMakeLists.txt b/app/CMakeLists.txt
+index 3bac55a..91d8d50 100644
+--- a/app/CMakeLists.txt
++++ b/app/CMakeLists.txt
+@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20.0)
+ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+ project(climate_node LANGUAGES C CXX)
+ 
+-target_sources(app PRIVATE src/main.cpp)
++target_sources(app PRIVATE src/main.cpp src/analytics.cpp src/recorder.cpp src/trace.cpp)
+ target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lib/climate/include)
+ # Zephyr's static initialiser macros omit fields, which C++ -Wextra reports
+ target_compile_options(app PRIVATE -Wall -Wextra -Werror -Wno-missing-field-initializers)
+diff --git a/app/Kconfig b/app/Kconfig
+new file mode 100644
+index 0000000..4583712
+--- /dev/null
++++ b/app/Kconfig
+@@ -0,0 +1,13 @@
++# Options for this application, followed by all of Zephyr's own
++menu "Climate node"
++
++config APP_HISTORY_COST_US
++	int "Microseconds of CPU time one access to the history takes"
++	default 20
++	range 1 100000
++	help
++	  The exercise check raises this to hold the shared data for longer.
++
++endmenu
++
++source "Kconfig.zephyr"
+diff --git a/app/prj.conf b/app/prj.conf
+index 48b3478..b6248a8 100644
+--- a/app/prj.conf
++++ b/app/prj.conf
+@@ -7,6 +7,15 @@ CONFIG_ETL=y
+ 
+ CONFIG_FPU=y
+ 
++# Used by workload.hpp to measure the CPU time of one thread
++CONFIG_THREAD_RUNTIME_STATS=y
++# A trace of every context switch, with thread names, for trace.cpp
++CONFIG_TRACING=y
++CONFIG_TRACING_USER=y
++CONFIG_THREAD_NAME=y
++# The control loop: more urgent than the other application threads
++CONFIG_MAIN_THREAD_PRIORITY=2
++
+ # No kernel heap, and no C library heap either: left alone, malloc and new take all the spare RAM
+ CONFIG_HEAP_MEM_POOL_SIZE=0
+ CONFIG_COMMON_LIBC_MALLOC_ARENA_SIZE=0
+diff --git a/app/src/analytics.cpp b/app/src/analytics.cpp
+new file mode 100644
+index 0000000..dfc6296
+--- /dev/null
++++ b/app/src/analytics.cpp
+@@ -0,0 +1,25 @@
++// Course code, not part of the exercise: leave it as it is.
++// Air quality statistics: once a second, 300 ms of work that shares no data with anyone.
++#include <zephyr/kernel.h>
++#include <zephyr/sys/printk.h>
++
++#include "workload.hpp"
++
++namespace {
++
++constexpr int kPriority = 6;  // below control, above the recorder
++
++K_TIMER_DEFINE(analytics_tick, nullptr, nullptr);
++
++void run(void*, void*, void*) {
++    k_timer_start(&analytics_tick, K_MSEC(995), K_MSEC(1000));
++    for (unsigned n = 1;; ++n) {
++        k_timer_status_sync(&analytics_tick);
++        workload::burn_cpu_us(300'000);
++        printk("analytics: n=%u\n", n);
++    }
++}
++
++K_THREAD_DEFINE(analytics, 1024, run, nullptr, nullptr, nullptr, kPriority, 0, 0);
++
++}  // namespace
+diff --git a/app/src/history.hpp b/app/src/history.hpp
+new file mode 100644
+index 0000000..0fc50bd
+--- /dev/null
++++ b/app/src/history.hpp
+@@ -0,0 +1,63 @@
++// Course code, not part of the exercise: leave it as it is.
++// The records waiting to be stored, and the slow storage they go to.
++#pragma once
++
++#include <zephyr/sys/printk.h>
++
++#include <array>
++#include <cstddef>
++
++#include "climate/types.hpp"
++#include "workload.hpp"
++
++namespace history {
++
++struct Record {
++    unsigned step;
++    climate::SensorReadings readings;
++    climate::Commands commands;
++};
++
++constexpr std::size_t kCapacity = 8;
++using Batch = std::array<Record, kCapacity>;
++
++// Holds the newest records. It is NOT thread safe: whoever shares it has to protect it.
++class History {
++public:
++    void add(const Record& record) {
++        touch();
++        if (count_ == kCapacity) {  // full: the oldest record goes
++            for (std::size_t i = 1; i < kCapacity; ++i) {
++                records_[i - 1] = records_[i];
++            }
++            --count_;
++        }
++        records_[count_++] = record;
++    }
++
++    // Moves every waiting record into out, oldest first, and returns how many there were
++    std::size_t take_all(Batch& out) {
++        touch();
++        out = records_;
++        const std::size_t count = count_;
++        count_ = 0;
++        return count;
++    }
++
++private:
++    static void touch() { workload::burn_cpu_us(CONFIG_APP_HISTORY_COST_US); }
++
++    Batch records_{};
++    std::size_t count_ = 0;
++};
++
++// Writes records out. Like flash memory it is slow: 20 ms, with the CPU busy.
++inline void store(const Batch& batch, std::size_t count) {
++    workload::burn_cpu_us(20'000);
++    for (std::size_t i = 0; i < count; ++i) {
++        printk("store: step=%u heat=%d fan=%d\n", batch[i].step, batch[i].commands.heater.value(),
++               batch[i].commands.fan.value());
++    }
++}
++
++}  // namespace history
+diff --git a/app/src/main.cpp b/app/src/main.cpp
+index 7b2ef41..e109b0a 100644
+--- a/app/src/main.cpp
++++ b/app/src/main.cpp
+@@ -10,6 +10,8 @@
+ 
+ #include "climate/controller.hpp"
+ #include "climate/link.hpp"
++#include "shared.hpp"
++#include "trace.hpp"
+ 
+ namespace {
+ 
+@@ -19,7 +21,9 @@ using Line = std::array<char, kLineSize>;
+ 
+ const device* const plant_uart = DEVICE_DT_GET(DT_ALIAS(plant_link));
+ 
+-K_TIMER_DEFINE(control_tick, nullptr, nullptr);
++void on_release(k_timer*) { trace::mark_release(); }
++
++K_TIMER_DEFINE(control_tick, on_release, nullptr);
+ K_MSGQ_DEFINE(received_lines, sizeof(Line), 4, 1);
+ 
+ // Collects bytes into lines. A line that is too long is dropped whole.
+@@ -84,6 +88,7 @@ int main() {
+         return 1;
+     }
+     uart_irq_rx_enable(plant_uart);
++    k_thread_name_set(k_current_get(), "control");
+     printk("climate-node: ready period_ms=%d\n", kPeriodMs);
+ 
+     climate::Controller controller;
+@@ -94,10 +99,16 @@ int main() {
+         const auto readings = fresh_reading(step - 1);
+         const climate::Commands commands = controller.update(readings);
+ 
++        k_sem_take(&shared::lock, K_FOREVER);
++        shared::records.add({step, readings.value_or(climate::SensorReadings{}), commands});
++        k_sem_give(&shared::lock);
++
+         // Log first: the simulator pauses as soon as the command line is complete
+         printk("climate-node: step=%u mode=%s heat=%d fan=%d cool=%d\n", step,
+                controller.safe() ? "safe" : "auto", commands.heater.value(), commands.fan.value(),
+                commands.cooling.value());
+         send_commands(step, commands, controller.safe());
++        trace::mark_sent();
++        trace::dump(step);
+     }
+ }
+diff --git a/app/src/recorder.cpp b/app/src/recorder.cpp
+new file mode 100644
+index 0000000..9658178
+--- /dev/null
++++ b/app/src/recorder.cpp
+@@ -0,0 +1,35 @@
++// Once a second, writes the waiting records to storage.
++#include <zephyr/kernel.h>
++
++#include "history.hpp"
++#include "shared.hpp"
++
++namespace shared {
++
++history::History records;
++K_SEM_DEFINE(lock, 1, 1);
++
++}  // namespace shared
++
++namespace {
++
++constexpr int kPriority = 10;  // the least urgent work on the node
++
++K_TIMER_DEFINE(recorder_tick, nullptr, nullptr);
++
++void run(void*, void*, void*) {
++    static history::Batch batch{};
++    k_timer_start(&recorder_tick, K_MSEC(990), K_MSEC(1000));
++    for (;;) {
++        k_timer_status_sync(&recorder_tick);
++        // Nobody else may touch the records while they are being written out
++        k_sem_take(&shared::lock, K_FOREVER);
++        const std::size_t count = shared::records.take_all(batch);
++        history::store(batch, count);
++        k_sem_give(&shared::lock);
++    }
++}
++
++K_THREAD_DEFINE(recorder, 1024, run, nullptr, nullptr, nullptr, kPriority, 0, 0);
++
++}  // namespace
+diff --git a/app/src/shared.hpp b/app/src/shared.hpp
+new file mode 100644
+index 0000000..4c4f2b3
+--- /dev/null
++++ b/app/src/shared.hpp
+@@ -0,0 +1,13 @@
++// What the control thread and the recorder thread share.
++#pragma once
++
++#include <zephyr/kernel.h>
++
++#include "history.hpp"
++
++namespace shared {
++
++extern history::History records;
++extern struct k_sem lock;  // one thread at a time may touch records
++
++}  // namespace shared
+diff --git a/app/src/trace.cpp b/app/src/trace.cpp
+new file mode 100644
+index 0000000..b4f0df4
+--- /dev/null
++++ b/app/src/trace.cpp
+@@ -0,0 +1,69 @@
++// Course code, not part of the exercise: leave it as it is.
++// Zephyr calls the hook below on every context switch (CONFIG_TRACING_USER).
++#include "trace.hpp"
++
++#include <zephyr/kernel.h>
++#include <zephyr/sys/printk.h>
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++namespace {
++
++struct Event {
++    std::uint32_t cycles;
++    k_tid_t thread;    // null for a mark
++    int priority;      // as it was at that moment, so inherited priority shows
++    const char* mark;  // null for a context switch
++};
++
++constexpr std::size_t kEvents = 64;
++std::array<Event, kEvents> events;
++std::size_t recorded = 0;
++std::size_t printed = 0;
++std::uint32_t release_cycles = 0;
++
++void record(k_tid_t thread, const char* mark) {
++    const unsigned key = irq_lock();
++    events[recorded % kEvents] = {k_cycle_get_32(), thread,
++                                  thread != nullptr ? k_thread_priority_get(thread) : 0, mark};
++    ++recorded;
++    irq_unlock(key);
++}
++
++}  // namespace
++
++extern "C" void sys_trace_thread_switched_in_user(void) {
++    record(k_sched_current_thread_query(), nullptr);
++}
++
++namespace trace {
++
++void mark_release() {
++    release_cycles = k_cycle_get_32();
++    record(nullptr, "release");
++}
++
++void mark_sent() { record(nullptr, "sent"); }
++
++void dump(unsigned step) {
++    const std::size_t end = recorded;
++    if (end - printed > kEvents) {
++        printk("trace: step=%u overflow\n", step);
++        printed = end - kEvents;
++    }
++    constexpr int kCyclesPerUs = CONFIG_SYS_CLOCK_HW_CYCLES_PER_SEC / 1'000'000;
++    for (; printed != end; ++printed) {
++        const Event event = events[printed % kEvents];
++        const int us = static_cast<std::int32_t>(event.cycles - release_cycles) / kCyclesPerUs;
++        if (event.mark != nullptr) {
++            printk("trace: step=%u t=%d mark=%s\n", step, us, event.mark);
++        } else {
++            printk("trace: step=%u t=%d thread=%s prio=%d\n", step, us,
++                   k_thread_name_get(event.thread), event.priority);
++        }
++    }
++}
++
++}  // namespace trace
+diff --git a/app/src/trace.hpp b/app/src/trace.hpp
+new file mode 100644
+index 0000000..8932c97
+--- /dev/null
++++ b/app/src/trace.hpp
+@@ -0,0 +1,11 @@
++// Course code, not part of the exercise: leave it as it is.
++// A small scheduler trace: which thread was given the CPU, when, and at what priority.
++#pragma once
++
++namespace trace {
++
++void mark_release();       // the control period starts; safe to call from an interrupt
++void mark_sent();          // the command has gone out
++void dump(unsigned step);  // print everything recorded since the last dump
++
++}  // namespace trace
+diff --git a/app/src/workload.hpp b/app/src/workload.hpp
+new file mode 100644
+index 0000000..4736314
+--- /dev/null
++++ b/app/src/workload.hpp
+@@ -0,0 +1,22 @@
++// Course code, not part of the exercise: leave it as it is.
++// Stands in for real work by using a known amount of the calling thread's CPU time.
++#pragma once
++
++#include <zephyr/kernel.h>
++
++#include <cstdint>
++
++namespace workload {
++
++// Returns once this thread has run for this long. Time spent preempted does not count, just as it
++// would not for real work.
++inline void burn_cpu_us(std::uint32_t microseconds) {
++    k_thread_runtime_stats_t stats{};
++    k_thread_runtime_stats_get(k_current_get(), &stats);
++    const std::uint64_t until = stats.execution_cycles + k_us_to_cyc_ceil64(microseconds);
++    do {
++        k_thread_runtime_stats_get(k_current_get(), &stats);
++    } while (stats.execution_cycles < until);
++}
++
++}  // namespace workload

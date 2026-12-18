@@ -1,0 +1,66 @@
+diff --git a/app/boards/stm32f4_disco.overlay b/app/boards/stm32f4_disco.overlay
+index fd311c7..bf5caa7 100644
+--- a/app/boards/stm32f4_disco.overlay
++++ b/app/boards/stm32f4_disco.overlay
+@@ -1,7 +1,7 @@
+ /* The console stays on USART2. USART3 (PD8 TX, PD9 RX) carries the plant link. */
+ / {
+ 	aliases {
+-		plant-link = &usart2;
++		plant-link = &usart3;
+ 	};
+ };
+ 
+diff --git a/app/src/main.cpp b/app/src/main.cpp
+index 2a0201a..74c09ad 100644
+--- a/app/src/main.cpp
++++ b/app/src/main.cpp
+@@ -37,8 +37,8 @@ void on_plant_byte(const device* uart, void*) {
+         if (uart_fifo_read(uart, &byte, 1) != 1) {
+             break;
+         }
+-        // A newline ends the line
+-        if (byte == '\n') {
++        // Accept either line ending, and ignore the empty line between the two of a CR LF pair
++        if (byte == '\n' || byte == '\r') {
+             if (!overflow && length > 0) {
+                 line[length] = '\0';
+                 (void)k_msgq_put(&received_lines, line.data(), K_NO_WAIT);
+@@ -53,13 +53,13 @@ void on_plant_byte(const device* uart, void*) {
+     }
+ }
+ 
+-// The newest reading for this step. Older ones are stale and ignored.
+-std::optional<climate::SensorReadings> fresh_reading(unsigned step) {
++// The newest reading that answers the previous step. Older ones are stale and ignored.
++std::optional<climate::SensorReadings> fresh_reading(unsigned previous_step) {
+     std::optional<climate::SensorReadings> readings;
+     Line line{};
+     while (k_msgq_get(&received_lines, line.data(), K_NO_WAIT) == 0) {
+         const auto frame = climate::parse_sensor_line(line.data());
+-        if (frame && frame->step == step) {
++        if (frame && frame->step == previous_step) {
+             readings = frame->readings;
+         }
+     }
+@@ -91,13 +91,18 @@ int main() {
+ 
+     for (unsigned step = 1;; ++step) {
+         k_timer_status_sync(&control_tick);
+-        const auto readings = fresh_reading(step);
++        const auto readings = fresh_reading(step - 1);
+         const climate::Commands commands = controller.update(readings);
+ 
+         // Log first: the simulator pauses as soon as the command line is complete
+-        printk("climate-node: step=%u mode=%s heat=%d fan=%d cool=%d\n", step,
++        printk("climate-node: step=%u mode=%s heat=%d fan=%d cool=%d", step,
+                controller.safe() ? "safe" : "auto", commands.heater.value(), commands.fan.value(),
+                commands.cooling.value());
++        if (readings) {
++            printk(" temp_mc=%d rh_permille=%d co2_ppm=%d nh3_ppb=%d", readings->temp_mc,
++                   readings->rh_permille, readings->co2_ppm, readings->nh3_ppb);
++        }
++        printk("\n");
+         send_commands(step, commands, controller.safe());
+     }
+ }

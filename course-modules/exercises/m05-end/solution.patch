@@ -1,0 +1,41 @@
+diff --git a/lib/climate/include/climate/controller.hpp b/lib/climate/include/climate/controller.hpp
+index c27a971..a19d0b2 100644
+--- a/lib/climate/include/climate/controller.hpp
++++ b/lib/climate/include/climate/controller.hpp
+@@ -24,6 +24,9 @@ struct ControllerConfig {
+     PiGains heat{0.3F, 0.0008F};
+     // Extra ventilation above the floor, 0 to 1, from the humidity error (60 % is 0.6)
+     PiGains humidity{2.0F, 0.005F};
++    // Drying gives way to heating from this far below setpoint, and stops this much further down
++    float cold_margin_k = 0.2F;
++    float cold_band_k = 0.5F;
+ };
+ 
+ class Controller {
+@@ -66,6 +69,12 @@ private:
+ 
+         // Moist air leaves through the fan
+         const int humid_by = r.rh_permille - config_.rh_setpoint_permille;
++        // Temperature comes first: the colder the house is below setpoint, the less the humidity
++        // loop may open the fan. The limit reaches the loop itself, so its integral does not wind
++        // up.
++        const float cold_by = static_cast<float>(-error_mc) / 1000.0F;  // kelvin below setpoint
++        const float room = 1.0F - (cold_by - config_.cold_margin_k) / config_.cold_band_k;
++        humidity_.set_high(std::clamp(room, 0.0F, 1.0F) * 0.85F);
+         const Permille drying = permille(humidity_.update(static_cast<float>(humid_by) / 1000.0F));
+ 
+         // Fresh air removes heat, gas and moisture, so the largest demand wins
+diff --git a/lib/climate/include/climate/pi.hpp b/lib/climate/include/climate/pi.hpp
+index 5e03443..4ae8a17 100644
+--- a/lib/climate/include/climate/pi.hpp
++++ b/lib/climate/include/climate/pi.hpp
+@@ -28,6 +28,9 @@ public:
+         return std::clamp(proportional_ + integral_, low_, high_);
+     }
+ 
++    // Move the upper limit, for a loop that has to give way to another one
++    void set_high(float high) { high_ = high; }
++
+     [[nodiscard]] float proportional() const { return proportional_; }
+     [[nodiscard]] float integral() const { return integral_; }
+ 

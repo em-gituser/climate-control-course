@@ -1,0 +1,19 @@
+diff --git a/lib/climate/include/climate/pi.hpp b/lib/climate/include/climate/pi.hpp
+index 2c5c55f..5e03443 100644
+--- a/lib/climate/include/climate/pi.hpp
++++ b/lib/climate/include/climate/pi.hpp
+@@ -18,7 +18,13 @@ public:
+     // One control step. The error is positive when the output should rise.
+     float update(float error) {
+         proportional_ = gains_.kp * error;
+-        integral_ += gains_.ki * dt_s_ * error;
++        const float candidate = integral_ + gains_.ki * dt_s_ * error;
++        const float wanted = proportional_ + candidate;
++        // Do not integrate any further into a limit
++        const bool winding_up = (wanted > high_ && error > 0) || (wanted < low_ && error < 0);
++        if (!winding_up) {
++            integral_ = candidate;
++        }
+         return std::clamp(proportional_ + integral_, low_, high_);
+     }
+ 

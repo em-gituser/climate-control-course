@@ -1,0 +1,328 @@
+diff --git a/app/CMakeLists.txt b/app/CMakeLists.txt
+index 0f066a8..3bac55a 100644
+--- a/app/CMakeLists.txt
++++ b/app/CMakeLists.txt
+@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20.0)
+ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+ project(climate_node LANGUAGES C CXX)
+ 
+-target_sources(app PRIVATE src/main.cpp src/sensor.c)
++target_sources(app PRIVATE src/main.cpp)
+ target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lib/climate/include)
+ # Zephyr's static initialiser macros omit fields, which C++ -Wextra reports
+ target_compile_options(app PRIVATE -Wall -Wextra -Werror -Wno-missing-field-initializers)
+diff --git a/app/src/main.cpp b/app/src/main.cpp
+index 07c5ae5..5f3a282 100644
+--- a/app/src/main.cpp
++++ b/app/src/main.cpp
+@@ -8,9 +8,9 @@
+ #include <cstddef>
+ #include <optional>
+ 
++#include "climate/conditioning.hpp"
+ #include "climate/controller.hpp"
+ #include "climate/link.hpp"
+-#include "sensor.h"
+ 
+ namespace {
+ 
+@@ -67,16 +67,6 @@ std::optional<climate::SensorReadings> fresh_reading(unsigned previous_step) {
+     return readings;
+ }
+ 
+-// Range checks and smooths the readings before the controller sees them
+-climate::SensorReadings condition(const climate::SensorReadings& raw) {
+-    sensor_put(SENSOR_TEMP, raw.temp_mc);
+-    sensor_put(SENSOR_RH, raw.rh_permille);
+-    sensor_put(SENSOR_CO2, raw.co2_ppm);
+-    sensor_put(SENSOR_NH3, raw.nh3_ppb);
+-    return {sensor_get(SENSOR_TEMP), sensor_get(SENSOR_RH), sensor_get(SENSOR_CO2),
+-            sensor_get(SENSOR_NH3)};
+-}
+-
+ void send_commands(unsigned step, const climate::Commands& c, bool safe) {
+     Line line{};
+     snprintk(line.data(), line.size(), "$A,%u,%d,%d,%d,%d\n", step, c.heater.value(), c.fan.value(),
+@@ -97,6 +87,7 @@ int main() {
+     uart_irq_rx_enable(plant_uart);
+     printk("climate-node: ready period_ms=%d\n", kPeriodMs);
+ 
++    climate::Conditioner conditioner;
+     climate::Controller controller;
+     k_timer_start(&control_tick, K_MSEC(kPeriodMs), K_MSEC(kPeriodMs));
+ 
+@@ -104,7 +95,15 @@ int main() {
+         k_timer_status_sync(&control_tick);
+         auto readings = fresh_reading(step - 1);
+         if (readings) {
+-            readings = condition(*readings);
++            const auto conditioned = conditioner.accept(*readings);
++            if (conditioned) {
++                readings = conditioned.value();
++            } else {
++                // A refused frame counts as a missing one, so a broken sensor ends in safe mode
++                printk("climate-node: refused step=%u channel=%d\n", step,
++                       static_cast<int>(conditioned.error().channel));
++                readings.reset();
++            }
+         }
+         const climate::Commands commands = controller.update(readings);
+ 
+diff --git a/app/src/sensor.c b/app/src/sensor.c
+deleted file mode 100644
+index bbc89e6..0000000
+--- a/app/src/sensor.c
++++ /dev/null
+@@ -1,33 +0,0 @@
+-#include "sensor.h"
+-
+-static const int limits[SENSOR_COUNT][2] = {
+-    {-40000, 80000}, /* temperature, thousandths of a degree C */
+-    {0, 1000},       /* relative humidity, per mille */
+-    {0, 10000},      /* CO2, ppm */
+-    {0, 100000},     /* NH3, ppb */
+-};
+-
+-static int window[SENSOR_COUNT][SENSOR_WINDOW];
+-static int next[SENSOR_COUNT];
+-
+-int sensor_put(int id, int value)
+-{
+-    if (value < limits[id][0] || value > limits[id][1]) {
+-        return -1;
+-    }
+-    window[id][next[id]] = value;
+-    next[id]++;
+-    if (next[id] > SENSOR_WINDOW) {
+-        next[id] = 0;
+-    }
+-    return 0;
+-}
+-
+-int sensor_get(int id)
+-{
+-    int sum = 0;
+-    for (int i = 0; i < SENSOR_WINDOW; i++) {
+-        sum += window[id][i];
+-    }
+-    return sum / SENSOR_WINDOW;
+-}
+diff --git a/app/src/sensor.h b/app/src/sensor.h
+deleted file mode 100644
+index 40b4456..0000000
+--- a/app/src/sensor.h
++++ /dev/null
+@@ -1,27 +0,0 @@
+-/* Sensor conditioning: range check and moving average. Inherited from an earlier controller. */
+-#ifndef SENSOR_H
+-#define SENSOR_H
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-#define SENSOR_TEMP 0
+-#define SENSOR_RH 1
+-#define SENSOR_CO2 2
+-#define SENSOR_NH3 3
+-#define SENSOR_COUNT 4
+-
+-#define SENSOR_WINDOW 4
+-
+-/* Take one raw value. Returns 0 when it was taken and -1 when it was out of range. */
+-int sensor_put(int id, int value);
+-
+-/* The average of the last SENSOR_WINDOW values taken. */
+-int sensor_get(int id);
+-
+-#ifdef __cplusplus
+-}
+-#endif
+-
+-#endif
+diff --git a/lib/climate/include/climate/conditioning.hpp b/lib/climate/include/climate/conditioning.hpp
+new file mode 100644
+index 0000000..0676ecb
+--- /dev/null
++++ b/lib/climate/include/climate/conditioning.hpp
+@@ -0,0 +1,131 @@
++// Range checks and smooths the readings. A value that has not passed its check has no type that the
++// filters accept, and one channel's value cannot be put into another channel's filter.
++#pragma once
++
++#include <etl/expected.h>
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++#include "climate/types.hpp"
++
++namespace climate {
++
++enum class Channel : std::uint8_t { temperature, humidity, co2, nh3 };
++
++// Which channel was out of range.
++struct RangeError {
++    Channel channel;
++};
++
++struct Range {
++    int min;
++    int max;
++};
++
++// The limits are picked by name, so no row can end up against the wrong channel.
++constexpr Range range_of(Channel channel) {
++    switch (channel) {
++        case Channel::temperature:
++            return {-40'000, 80'000};
++        case Channel::humidity:
++            return {0, 1'000};
++        case Channel::co2:
++            return {0, 10'000};
++        case Channel::nh3:
++            return {0, 100'000};
++    }
++    return {0, -1};  // not a channel: nothing is in range
++}
++
++// A raw value that is known to be within its channel's range. make() is the only way to get one.
++template <Channel C>
++class Sample {
++public:
++    [[nodiscard]] static etl::expected<Sample, RangeError> make(int raw) {
++        constexpr Range range = range_of(C);
++        static_assert(range.min < range.max);
++        if (raw < range.min || raw > range.max) {
++            return etl::unexpected<RangeError>{RangeError{C}};
++        }
++        return Sample{raw};
++    }
++
++    [[nodiscard]] constexpr int value() const { return value_; }
++
++private:
++    constexpr explicit Sample(int value) : value_{value} {}
++    int value_;
++};
++
++// The average of the last N samples of one channel, or of as many as there are.
++template <Channel C, std::size_t N = 4>
++class MovingAverage {
++    static_assert(N > 0);
++
++public:
++    void push(Sample<C> sample) {
++        values_[next_] = sample.value();
++        next_ = (next_ + 1) % N;
++        if (count_ < N) {
++            ++count_;
++        }
++    }
++
++    [[nodiscard]] int average() const {
++        if (count_ == 0) {
++            return 0;
++        }
++        int sum = 0;
++        for (std::size_t i = 0; i < count_; ++i) {
++            sum += values_[i];
++        }
++        return sum / static_cast<int>(count_);
++    }
++
++private:
++    std::array<int, N> values_{};
++    std::size_t next_ = 0;
++    std::size_t count_ = 0;
++};
++
++class Conditioner {
++public:
++    // Takes one frame of raw readings and returns the smoothed ones. If any value is out of range,
++    // the whole frame is refused and no filter changes.
++    [[nodiscard]] etl::expected<SensorReadings, RangeError> accept(const SensorReadings& raw) {
++        const auto temperature = Sample<Channel::temperature>::make(raw.temp_mc);
++        const auto humidity = Sample<Channel::humidity>::make(raw.rh_permille);
++        const auto co2 = Sample<Channel::co2>::make(raw.co2_ppm);
++        const auto nh3 = Sample<Channel::nh3>::make(raw.nh3_ppb);
++
++        if (!temperature) {
++            return etl::unexpected<RangeError>{temperature.error()};
++        }
++        if (!humidity) {
++            return etl::unexpected<RangeError>{humidity.error()};
++        }
++        if (!co2) {
++            return etl::unexpected<RangeError>{co2.error()};
++        }
++        if (!nh3) {
++            return etl::unexpected<RangeError>{nh3.error()};
++        }
++
++        temperature_.push(temperature.value());
++        humidity_.push(humidity.value());
++        co2_.push(co2.value());
++        nh3_.push(nh3.value());
++        return SensorReadings{temperature_.average(), humidity_.average(), co2_.average(),
++                              nh3_.average()};
++    }
++
++private:
++    MovingAverage<Channel::temperature> temperature_;
++    MovingAverage<Channel::humidity> humidity_;
++    MovingAverage<Channel::co2> co2_;
++    MovingAverage<Channel::nh3> nh3_;
++};
++
++}  // namespace climate
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+index 2496bee..fd42991 100644
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -15,7 +15,8 @@ if(NOT EXISTS ${ETL_INCLUDE}/etl/expected.h)
+   message(FATAL_ERROR "ETL not found: rebuild the dev container")
+ endif()
+ 
+-add_executable(unit_tests test_slew_limiter.cpp test_link.cpp test_controller.cpp test_barn.cpp)
++add_executable(unit_tests test_slew_limiter.cpp test_link.cpp test_controller.cpp test_barn.cpp
++                          test_conditioning.cpp)
+ target_include_directories(unit_tests PRIVATE ../../lib/climate/include)
+ target_include_directories(unit_tests SYSTEM PRIVATE ${ETL_INCLUDE})
+ target_compile_options(unit_tests PRIVATE -Wall -Wextra -Werror
+diff --git a/tests/unit/test_conditioning.cpp b/tests/unit/test_conditioning.cpp
+new file mode 100644
+index 0000000..a511b41
+--- /dev/null
++++ b/tests/unit/test_conditioning.cpp
+@@ -0,0 +1,29 @@
++#include <gtest/gtest.h>
++
++#include "climate/conditioning.hpp"
++
++using climate::Channel;
++using climate::Conditioner;
++
++TEST(Conditioning, AveragesOnlyWhatItHolds) {
++    Conditioner conditioner;
++    EXPECT_EQ(conditioner.accept({20'000, 600, 1500, 10'000}).value().temp_mc, 20'000);
++    EXPECT_EQ(conditioner.accept({22'000, 600, 1500, 10'000}).value().temp_mc, 21'000);
++}
++
++TEST(Conditioning, ForgetsAllButTheLastFour) {
++    Conditioner conditioner;
++    for (const int co2 : {1000, 2000, 3000, 4000}) {
++        ASSERT_TRUE(conditioner.accept({20'000, 600, co2, 10'000}).has_value());
++    }
++    EXPECT_EQ(conditioner.accept({20'000, 600, 5000, 10'000}).value().co2_ppm, 3500);
++}
++
++TEST(Conditioning, RefusesAWholeFrameAndKeepsItsHistory) {
++    Conditioner conditioner;
++    ASSERT_TRUE(conditioner.accept({20'000, 600, 1500, 10'000}).has_value());
++    const auto refused = conditioner.accept({30'000, 1001, 1500, 10'000});
++    ASSERT_FALSE(refused.has_value());
++    EXPECT_EQ(refused.error().channel, Channel::humidity);
++    EXPECT_EQ(conditioner.accept({20'000, 600, 1500, 10'000}).value().temp_mc, 20'000);
++}

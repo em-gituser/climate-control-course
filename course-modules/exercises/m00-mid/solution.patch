@@ -1,0 +1,47 @@
+diff --git a/app/Kconfig b/app/Kconfig
+new file mode 100644
+index 0000000..3f8f0a6
+--- /dev/null
++++ b/app/Kconfig
+@@ -0,0 +1,13 @@
++# Options for this application, followed by all of Zephyr's own
++menu "Climate node"
++
++config APP_REPORT_PERIOD_S
++	int "Seconds between console reports"
++	default 5
++	range 1 3600
++	help
++	  The controller still runs every second. Only the console report is less frequent.
++
++endmenu
++
++source "Kconfig.zephyr"
+diff --git a/app/src/main.cpp b/app/src/main.cpp
+index 7b2ef41..5cfda67 100644
+--- a/app/src/main.cpp
++++ b/app/src/main.cpp
+@@ -14,6 +14,8 @@
+ namespace {
+ 
+ constexpr int kPeriodMs = 1000;
++// Control steps between two console reports
++constexpr unsigned kReportEvery = CONFIG_APP_REPORT_PERIOD_S * 1000 / kPeriodMs;
+ constexpr std::size_t kLineSize = 64;
+ using Line = std::array<char, kLineSize>;
+ 
+@@ -95,9 +97,11 @@ int main() {
+         const climate::Commands commands = controller.update(readings);
+ 
+         // Log first: the simulator pauses as soon as the command line is complete
+-        printk("climate-node: step=%u mode=%s heat=%d fan=%d cool=%d\n", step,
+-               controller.safe() ? "safe" : "auto", commands.heater.value(), commands.fan.value(),
+-               commands.cooling.value());
++        if (step % kReportEvery == 0) {
++            printk("climate-node: step=%u mode=%s heat=%d fan=%d cool=%d\n", step,
++                   controller.safe() ? "safe" : "auto", commands.heater.value(),
++                   commands.fan.value(), commands.cooling.value());
++        }
+         send_commands(step, commands, controller.safe());
+     }
+ }

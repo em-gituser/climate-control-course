@@ -1,0 +1,123 @@
+diff --git a/app/Kconfig b/app/Kconfig
+new file mode 100644
+index 0000000..6330c1f
+--- /dev/null
++++ b/app/Kconfig
+@@ -0,0 +1,13 @@
++# Options for this application, followed by all of Zephyr's own
++menu "Climate node"
++
++config APP_REPORT_COST_MS
++	int "Milliseconds of CPU time one report takes to write"
++	default 300
++	range 1 60000
++	help
++	  Stands in for a slow display or SD card.
++
++endmenu
++
++source "Kconfig.zephyr"
+diff --git a/app/prj.conf b/app/prj.conf
+index 48b3478..7cf4555 100644
+--- a/app/prj.conf
++++ b/app/prj.conf
+@@ -7,6 +7,9 @@ CONFIG_ETL=y
+ 
+ CONFIG_FPU=y
+ 
++# Used by workload.hpp to measure the CPU time of one thread
++CONFIG_THREAD_RUNTIME_STATS=y
++
+ # No kernel heap, and no C library heap either: left alone, malloc and new take all the spare RAM
+ CONFIG_HEAP_MEM_POOL_SIZE=0
+ CONFIG_COMMON_LIBC_MALLOC_ARENA_SIZE=0
+diff --git a/app/src/main.cpp b/app/src/main.cpp
+index 7b2ef41..728b595 100644
+--- a/app/src/main.cpp
++++ b/app/src/main.cpp
+@@ -10,10 +10,12 @@
+ 
+ #include "climate/controller.hpp"
+ #include "climate/link.hpp"
++#include "report.hpp"
+ 
+ namespace {
+ 
+ constexpr int kPeriodMs = 1000;
++constexpr unsigned kReportEvery = 5;  // control steps between two status reports
+ constexpr std::size_t kLineSize = 64;
+ using Line = std::array<char, kLineSize>;
+ 
+@@ -98,6 +100,10 @@ int main() {
+         printk("climate-node: step=%u mode=%s heat=%d fan=%d cool=%d\n", step,
+                controller.safe() ? "safe" : "auto", commands.heater.value(), commands.fan.value(),
+                commands.cooling.value());
++        if (step % kReportEvery == 0) {
++            report::write(
++                {step, readings.value_or(climate::SensorReadings{}), commands, controller.safe()});
++        }
+         send_commands(step, commands, controller.safe());
+     }
+ }
+diff --git a/app/src/report.hpp b/app/src/report.hpp
+new file mode 100644
+index 0000000..a25e156
+--- /dev/null
++++ b/app/src/report.hpp
+@@ -0,0 +1,28 @@
++// Course code, not part of the exercise: leave it as it is.
++// The status report, and the slow device it is written to.
++#pragma once
++
++#include <zephyr/sys/printk.h>
++
++#include "climate/types.hpp"
++#include "workload.hpp"
++
++namespace report {
++
++struct Report {
++    unsigned step;
++    climate::SensorReadings readings;  // zeros when the step had no reading
++    climate::Commands commands;
++    bool safe;
++};
++
++// Writes one report. Like a display or an SD card it is slow, and it keeps the CPU busy.
++inline void write(const Report& r) {
++    workload::burn_cpu_us(CONFIG_APP_REPORT_COST_MS * 1000U);
++    printk("report: step=%u temp=%d rh=%d co2=%d nh3=%d heat=%d fan=%d cool=%d mode=%s\n", r.step,
++           r.readings.temp_mc, r.readings.rh_permille, r.readings.co2_ppm, r.readings.nh3_ppb,
++           r.commands.heater.value(), r.commands.fan.value(), r.commands.cooling.value(),
++           r.safe ? "safe" : "auto");
++}
++
++}  // namespace report
+diff --git a/app/src/workload.hpp b/app/src/workload.hpp
+new file mode 100644
+index 0000000..4736314
+--- /dev/null
++++ b/app/src/workload.hpp
+@@ -0,0 +1,22 @@
++// Course code, not part of the exercise: leave it as it is.
++// Stands in for real work by using a known amount of the calling thread's CPU time.
++#pragma once
++
++#include <zephyr/kernel.h>
++
++#include <cstdint>
++
++namespace workload {
++
++// Returns once this thread has run for this long. Time spent preempted does not count, just as it
++// would not for real work.
++inline void burn_cpu_us(std::uint32_t microseconds) {
++    k_thread_runtime_stats_t stats{};
++    k_thread_runtime_stats_get(k_current_get(), &stats);
++    const std::uint64_t until = stats.execution_cycles + k_us_to_cyc_ceil64(microseconds);
++    do {
++        k_thread_runtime_stats_get(k_current_get(), &stats);
++    } while (stats.execution_cycles < until);
++}
++
++}  // namespace workload

@@ -1,0 +1,175 @@
+diff --git a/lib/climate/include/climate/controller.hpp b/lib/climate/include/climate/controller.hpp
+index 099a5fb..c27a971 100644
+--- a/lib/climate/include/climate/controller.hpp
++++ b/lib/climate/include/climate/controller.hpp
+@@ -1,10 +1,10 @@
+-// A deliberately simple proportional controller. It holds a little below the temperature setpoint
+-// because it has no integral action; Module 5 replaces it with a proper PID.
++// The heater follows a PI loop on temperature. A second PI loop dries the air with the fan.
+ #pragma once
+ 
+ #include <algorithm>
+ #include <optional>
+ 
++#include "climate/pi.hpp"
+ #include "climate/slew_limiter.hpp"
+ #include "climate/types.hpp"
+ 
+@@ -14,17 +14,24 @@ struct ControllerConfig {
+     int temp_setpoint_mc = 24'000;
+     int co2_limit_ppm = 3'000;
+     int nh3_limit_ppb = 20'000;
+-    int rh_limit_permille = 700;
++    int rh_setpoint_permille = 600;
+     Permille min_fan{150};    // ventilation floor, never lower in normal running
+     Permille safe_fan{300};   // used when there is no trustworthy reading
+     Permille max_step{50};    // largest actuator move per control step
+     unsigned max_missed = 3;  // consecutive missing readings before safe mode
++    float period_s = 1.0F;    // time between two calls of update()
++    // Heater, 0 to 1, from the temperature error in kelvin
++    PiGains heat{0.3F, 0.0008F};
++    // Extra ventilation above the floor, 0 to 1, from the humidity error (60 % is 0.6)
++    PiGains humidity{2.0F, 0.005F};
+ };
+ 
+ class Controller {
+ public:
+     explicit Controller(const ControllerConfig& config = {})
+         : config_{config},
++          heat_{config.heat, config.period_s, 0.0F, 1.0F},
++          humidity_{config.humidity, config.period_s, 0.0F, 0.85F},
+           heater_{config.max_step},
+           fan_{config.max_step},
+           cooling_{config.max_step} {}
+@@ -44,20 +51,28 @@ public:
+     }
+ 
+     [[nodiscard]] bool safe() const { return safe_; }
++    [[nodiscard]] const Pi& heat_loop() const { return heat_; }
++    [[nodiscard]] const Pi& humidity_loop() const { return humidity_; }
+ 
+ private:
+-    [[nodiscard]] Commands demand(const SensorReadings& r) const {
++    static Permille permille(float fraction) {
++        return Permille{static_cast<int>(fraction * 1000.0F + 0.5F)};  // fraction is never negative
++    }
++
++    Commands demand(const SensorReadings& r) {
+         const int error_mc = r.temp_mc - config_.temp_setpoint_mc;  // positive when too warm
+ 
+-        // 250 permille of heat for each degree below the setpoint
+-        const Permille heater{-error_mc / 4};
++        const Permille heater = permille(heat_.update(static_cast<float>(-error_mc) / 1000.0F));
++
++        // Moist air leaves through the fan
++        const int humid_by = r.rh_permille - config_.rh_setpoint_permille;
++        const Permille drying = permille(humidity_.update(static_cast<float>(humid_by) / 1000.0F));
+ 
+         // Fresh air removes heat, gas and moisture, so the largest demand wins
+         const int for_heat = (error_mc - 1'000) / 5;
+         const int for_co2 = r.co2_ppm - config_.co2_limit_ppm;
+         const int for_nh3 = (r.nh3_ppb - config_.nh3_limit_ppb) / 20;
+-        const int for_rh = (r.rh_permille - config_.rh_limit_permille) * 2;
+-        const int extra = std::max({0, for_heat, for_co2, for_nh3, for_rh});
++        const int extra = std::max({0, for_heat, for_co2, for_nh3, drying.value()});
+         const Permille fan{config_.min_fan.value() + extra};
+ 
+         // Cooling pads only when well above the setpoint and the air is not already humid
+@@ -68,6 +83,8 @@ private:
+     }
+ 
+     ControllerConfig config_;
++    Pi heat_;
++    Pi humidity_;
+     SlewLimiter heater_;
+     SlewLimiter fan_;
+     SlewLimiter cooling_;
+diff --git a/lib/climate/include/climate/pi.hpp b/lib/climate/include/climate/pi.hpp
+new file mode 100644
+index 0000000..5e03443
+--- /dev/null
++++ b/lib/climate/include/climate/pi.hpp
+@@ -0,0 +1,43 @@
++// A PI controller with a fixed time step. Portable: no RTOS or hardware headers.
++#pragma once
++
++#include <algorithm>
++
++namespace climate {
++
++struct PiGains {
++    float kp;  // output per unit of error
++    float ki;  // output per unit of error per second, which is kp divided by the integral time
++};
++
++class Pi {
++public:
++    constexpr Pi(PiGains gains, float dt_s, float low, float high)
++        : gains_{gains}, dt_s_{dt_s}, low_{low}, high_{high} {}
++
++    // One control step. The error is positive when the output should rise.
++    float update(float error) {
++        proportional_ = gains_.kp * error;
++        const float candidate = integral_ + gains_.ki * dt_s_ * error;
++        const float wanted = proportional_ + candidate;
++        // Do not integrate any further into a limit
++        const bool winding_up = (wanted > high_ && error > 0) || (wanted < low_ && error < 0);
++        if (!winding_up) {
++            integral_ = candidate;
++        }
++        return std::clamp(proportional_ + integral_, low_, high_);
++    }
++
++    [[nodiscard]] float proportional() const { return proportional_; }
++    [[nodiscard]] float integral() const { return integral_; }
++
++private:
++    PiGains gains_;
++    float dt_s_;
++    float low_;
++    float high_;
++    float proportional_ = 0;
++    float integral_ = 0;
++};
++
++}  // namespace climate
+diff --git a/tests/unit/test_controller.cpp b/tests/unit/test_controller.cpp
+index b43668a..2ef41d9 100644
+--- a/tests/unit/test_controller.cpp
++++ b/tests/unit/test_controller.cpp
+@@ -37,9 +37,12 @@ TEST(Controller, KeepsTheVentilationFloorWhenAllIsWell) {
+     EXPECT_EQ(out.cooling.value(), 0);
+ }
+ 
+-TEST(Controller, HeatsInProportionWhenCold) {
++TEST(Controller, HeatsHarderTheLongerItStaysCold) {
+     Controller controller;
+-    EXPECT_EQ(settle(controller, {22'000, 550, 2000, 10'000}).heater.value(), 500);
++    const int first = settle(controller, {23'000, 550, 2000, 10'000}).heater.value();
++    const int later = settle(controller, {23'000, 550, 2000, 10'000}).heater.value();
++    EXPECT_GE(first, 300);
++    EXPECT_GT(later, first);
+ }
+ 
+ TEST(Controller, VentilatesWhenAGasLimitIsExceeded) {
+@@ -48,12 +51,18 @@ TEST(Controller, VentilatesWhenAGasLimitIsExceeded) {
+     EXPECT_EQ(settle(controller, {24'000, 550, 2000, 26'000}).fan.value(), 450);
+ }
+ 
++TEST(Controller, OpensTheFanToDryHumidAir) {
++    Controller controller;
++    EXPECT_GT(settle(controller, {24'000, 750, 2000, 10'000}).fan.value(), 150);
++}
++
+ TEST(Controller, HoldsThroughAShortGapThenGoesSafe) {
+     Controller controller;
+     settle(controller, {22'000, 550, 2000, 10'000});
+     controller.update(std::nullopt);
+-    controller.update(std::nullopt);
++    const int held = controller.update(std::nullopt).heater.value();
+     EXPECT_FALSE(controller.safe());
+-    EXPECT_EQ(controller.update(std::nullopt).heater.value(), 450);  // third miss: ramping off
++    EXPECT_EQ(controller.update(std::nullopt).heater.value(),
++              held - 50);  // third miss: ramping off
+     EXPECT_TRUE(controller.safe());
+ }

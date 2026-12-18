@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/em-gituser/climate-dev:latest
+
+jobs:
+  checks:
+    # GitHub-hosted on purpose: pull requests from forks must never reach a self-hosted runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # The published image is used unless this change touches what goes into it
+      - name: Does the dev container need building?
+        id: image
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n $BASE && $BASE != 0000000000000000000000000000000000000000 ]] \
+              && git cat-file -e "$BASE^{commit}" 2>/dev/null \
+              && git diff --quiet "$BASE" HEAD -- .devcontainer west.yml; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pull the published dev container
+        id: pull
+        if: steps.image.outputs.build == 'false'
+        continue-on-error: true
+        run: |
+          docker pull "$IMAGE"
+          docker tag "$IMAGE" climate-dev
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.image.outputs.build == 'true' || steps.pull.outcome == 'failure'
+
+      - name: Build the dev container
+        if: steps.image.outputs.build == 'true' || steps.pull.outcome == 'failure'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .devcontainer/Dockerfile
+          load: true
+          tags: climate-dev
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Format, unit tests, firmware build, size budget, boot tests
+        run: >
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp
+          -v "$PWD:/work" -w /work climate-dev bash scripts/ci.sh
+
+      - name: Keep the simulator logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: renode-results
+          path: build-robot
+          if-no-files-found: ignore

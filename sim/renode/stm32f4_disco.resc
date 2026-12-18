@@ -1,0 +1,17 @@
+:name: Climate control node
+:description: STM32F4 Discovery running the course firmware
+
+$bin?=@build/zephyr/zephyr.elf
+
+using sysbus
+mach create "climate-node"
+machine LoadPlatformDescription $ORIGIN/stm32f4_disco.repl
+
+macro reset
+"""
+    sysbus LoadELF $bin
+"""
+runMacro $reset
+
+# Run as fast as the computer allows instead of at wall-clock speed
+emulation SetGlobalAdvanceImmediately true
